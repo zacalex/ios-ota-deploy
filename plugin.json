@@ -1,8 +1,8 @@
 {
   "name": "ios-ota-deploy",
   "displayName": "iOS Remote OTA Deploy",
-  "version": "1.0.0",
-  "description": "Deploy signed iOS, CarPlay, and WidgetKit development builds Over-The-Air via Apple itms-services:// and Cloudflare Workers Static Assets — no VPN, no R2 bucket, and no TestFlight wait.",
+  "version": "1.1.0",
+  "description": "Deploy signed iOS, CarPlay, and WidgetKit development builds Over-The-Air via Apple itms-services:// and Cloudflare Workers — passcode-protected HMAC tickets, automatic 20 MiB multi-chunk streaming (>25 MiB IPAs without R2), no VPN, and no TestFlight wait.",
   "author": {
     "name": "Calvin Huang",
     "url": "https://github.com/zacalex"

@@ -39,6 +39,9 @@ done
 BUILD_DIR="$IOS_DIR/.build"
 OTA_WORKER_DIR="$SCRIPT_DIR/ota"
 TOKEN_FILE="$BUILD_DIR/ota_token.txt"
+PASSCODE_FILE="$BUILD_DIR/ota_passcode.txt"
+SIGNING_SECRET_FILE="$BUILD_DIR/ota_signing_secret.txt"
+SECRETS_JSON="$BUILD_DIR/ota_secrets.json"
 ARCHIVE_PATH="$BUILD_DIR/${APP_NAME}-OTA.xcarchive"
 EXPORT_DIR="$BUILD_DIR/Export-OTA"
 EXPORT_OPTIONS="$BUILD_DIR/ExportOptions-OTA.plist"
@@ -55,10 +58,38 @@ else
   chmod 600 "$TOKEN_FILE"
 fi
 
-if [[ -z "$TOKEN" ]]; then
-  echo "ERROR: Empty OTA token." >&2
+if [[ -n "${OTA_PASSCODE:-}" ]]; then
+  printf "%s" "$OTA_PASSCODE" > "$PASSCODE_FILE"
+  chmod 600 "$PASSCODE_FILE"
+elif [[ -f "$PASSCODE_FILE" ]]; then
+  OTA_PASSCODE="$(tr -d '[:space:]' < "$PASSCODE_FILE")"
+else
+  OTA_PASSCODE="$(python3 -c 'import secrets, string; alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; print("".join(secrets.choice(alphabet) for _ in range(8)))')"
+  printf "%s" "$OTA_PASSCODE" > "$PASSCODE_FILE"
+  chmod 600 "$PASSCODE_FILE"
+fi
+
+if [[ -f "$SIGNING_SECRET_FILE" ]]; then
+  OTA_SIGNING_SECRET="$(tr -d '[:space:]' < "$SIGNING_SECRET_FILE")"
+else
+  OTA_SIGNING_SECRET="$(openssl rand -hex 32)"
+  printf "%s" "$OTA_SIGNING_SECRET" > "$SIGNING_SECRET_FILE"
+  chmod 600 "$SIGNING_SECRET_FILE"
+fi
+
+if [[ -z "$TOKEN" || -z "$OTA_PASSCODE" || -z "$OTA_SIGNING_SECRET" ]]; then
+  echo "ERROR: Empty OTA token, passcode, or signing secret." >&2
   exit 1
 fi
+
+# JSON format avoids dotenv $VAR expansion pitfalls inside cf deploy --secrets-file
+python3 -c '
+import json, os, sys
+path = sys.argv[1]
+with open(path, "w", encoding="utf-8") as f:
+    json.dump({"OTA_PASSCODE": os.environ["OTA_PASSCODE"], "OTA_SIGNING_SECRET": os.environ["OTA_SIGNING_SECRET"]}, f)
+os.chmod(path, 0o600)
+' "$SECRETS_JSON"
 
 echo "=== 1. Archiving ${APP_NAME} (${CONFIGURATION}) ==="
 rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR" "$DIST_DIR"
@@ -95,7 +126,6 @@ if [[ -n "$REQUIRED_ENTITLEMENTS" ]]; then
   echo "Verified required entitlements on main app bundle."
 fi
 
-# Verify target UDID is provisioned in the main .app AND every embedded .appex
 check_udid() {
   local bundle="$1"
   local profile="$bundle/embedded.mobileprovision"
@@ -120,12 +150,10 @@ fi
 echo "Verified UDID $TARGET_UDID on main .app and ${APPEX_COUNT} embedded .appex extension(s)."
 
 TS="$(date -u +%Y%m%d%H%M%S)"
+BUILD_ID="${BUILD}-${TS}"
 PUBLISH_TIME_LOCAL="$(date '+%b %d, %Y · %I:%M %p %Z')"
 IPA_NAME="${APP_NAME}-b${BUILD}-${TS}.ipa"
 BASE_URL="https://${OTA_DOMAIN}/${TOKEN}"
-MANIFEST_URL="${BASE_URL}/manifest.plist"
-ENCODED_MANIFEST_URL="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$MANIFEST_URL")"
-ITMS_URL="itms-services://?action=download-manifest&url=${ENCODED_MANIFEST_URL}"
 
 cat > "$EXPORT_OPTIONS" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -172,217 +200,105 @@ xcodebuild -exportArchive \
   echo "ERROR: Exported manifest.plist not found at $EXPORT_DIR/manifest.plist" >&2
   exit 1
 }
+plutil -lint "$EXPORT_DIR/manifest.plist"
 
-IPA_BYTES="$(wc -c < "$EXPORT_DIR/${APP_NAME}.ipa" | tr -d '[:space:]')"
-if (( IPA_BYTES > 26214400 )); then
-  echo "ERROR: Exported IPA is ${IPA_BYTES} bytes, exceeding Cloudflare Workers Static Assets 25 MiB per-file limit." >&2
-  echo "Host the IPA in Cloudflare R2 (or another HTTPS store) and update appURL in manifest.plist." >&2
-  exit 1
-fi
-
-echo "=== 4. Building static OTA dist folder ==="
+echo "=== 4. Building protected static asset bundle (auto 20 MiB chunking > 24 MiB) ==="
 mkdir -p "$DIST_DIR/$TOKEN"
 : > "$DIST_DIR/.assetsignore"
 
-# Note: No root index.html is created so GET https://<OTA_DOMAIN>/ returns HTTP 404.
-cat > "$DIST_DIR/_headers" <<EOF
-/*
-  X-Robots-Tag: noindex, nofollow
-  Cache-Control: no-store, max-age=0
-
-/*.plist
-  Content-Type: application/xml; charset=utf-8
-
-/*.ipa
-  Content-Type: application/octet-stream
-EOF
-
-cp "$EXPORT_DIR/${APP_NAME}.ipa" "$DIST_DIR/$TOKEN/$IPA_NAME"
-cp "$EXPORT_DIR/manifest.plist" "$DIST_DIR/$TOKEN/manifest.plist"
-plutil -lint "$DIST_DIR/$TOKEN/manifest.plist"
-
+HAS_ICON="false"
 if [[ -f "$APP_ICON_SRC" ]]; then
   sips -z 57 57 "$APP_ICON_SRC" --out "$DIST_DIR/$TOKEN/icon-57.png" >/dev/null
   sips -z 512 512 "$APP_ICON_SRC" --out "$DIST_DIR/$TOKEN/icon-512.png" >/dev/null
-  ICON_TAG="<img class=\"icon\" src=\"./icon-512.png\" alt=\"${DISPLAY_NAME} icon\">"
+  HAS_ICON="true"
 else
   echo "WARN: App icon not found at $APP_ICON_SRC; skipping icon resize." >&2
-  ICON_TAG=""
 fi
 
 swift "$SCRIPT_DIR/make_qr.swift" "${BASE_URL}/" "$DIST_DIR/$TOKEN/qr.png"
-IPA_SIZE_MB="$(python3 -c 'import os,sys; print(f"{os.path.getsize(sys.argv[1])/1024/1024:.1f} MB")' "$DIST_DIR/$TOKEN/$IPA_NAME")"
 
-cat > "$DIST_DIR/$TOKEN/index.html" <<EOF
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="robots" content="noindex, nofollow">
-  <title>${DISPLAY_NAME} — Private iPhone Install</title>
-  <style>
-    :root {
-      color-scheme: light dark;
-      --bg: #f7f6f2;
-      --card: #ffffff;
-      --ink: #161616;
-      --muted: #5c5c57;
-      --line: rgba(22, 22, 22, 0.12);
-      --btn-bg: #161616;
-      --btn-ink: #ffffff;
-      --accent: #29784f;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #111316;
-        --card: #1b1e22;
-        --ink: #f2f2ed;
-        --muted: #abafb8;
-        --line: rgba(255, 255, 255, 0.12);
-        --btn-bg: #f2f2ed;
-        --btn-ink: #111316;
-        --accent: #3ea36d;
-      }
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
-      background: var(--bg);
-      color: var(--ink);
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
-    }
-    .card {
-      width: 100%;
-      max-width: 400px;
-      background: var(--card);
-      border: 1px solid var(--line);
-      border-radius: 14px;
-      padding: 24px;
-      text-align: center;
-      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.10);
-    }
-    .icon {
-      width: 76px;
-      height: 76px;
-      border-radius: 18px;
-      border: 1px solid var(--line);
-      margin-bottom: 12px;
-    }
-    .eyebrow {
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: 0.12em;
-      text-transform: uppercase;
-      color: var(--muted);
-      margin: 0 0 4px;
-    }
-    h1 {
-      font-family: ui-serif, Georgia, serif;
-      font-size: 26px;
-      margin: 0 0 6px;
-    }
-    .meta {
-      font-size: 13px;
-      color: var(--muted);
-      margin: 0 0 18px;
-      line-height: 1.45;
-    }
-    .install-btn {
-      display: block;
-      width: 100%;
-      padding: 14px 16px;
-      border-radius: 10px;
-      background: var(--btn-bg);
-      color: var(--btn-ink);
-      text-decoration: none;
-      font-weight: 700;
-      font-size: 15px;
-      margin-bottom: 14px;
-    }
-    .badge {
-      display: inline-block;
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--accent);
-      margin-bottom: 16px;
-    }
-    .steps {
-      text-align: left;
-      font-size: 12.5px;
-      color: var(--muted);
-      line-height: 1.55;
-      border-top: 1px solid var(--line);
-      padding-top: 14px;
-      margin: 0 0 16px;
-    }
-    .steps ol {
-      margin: 6px 0 0;
-      padding-left: 18px;
-    }
-    .qr-wrap {
-      border-top: 1px solid var(--line);
-      padding-top: 14px;
-    }
-    .qr {
-      width: 148px;
-      height: 148px;
-      border-radius: 8px;
-      background: #fff;
-      padding: 4px;
-    }
-    .foot {
-      font-size: 11px;
-      color: var(--muted);
-      margin: 12px 0 0;
-    }
-  </style>
-</head>
-<body>
-  <main class="card">
-    ${ICON_TAG}
-    <p class="eyebrow">Private Development Build</p>
-    <h1>${DISPLAY_NAME}</h1>
-    <p class="meta">Version ${VERSION} (Build ${BUILD}) · ${IPA_SIZE_MB}<br>${PUBLISH_TIME_LOCAL}</p>
-    <a class="install-btn" href="${ITMS_URL}">Install on iPhone</a>
-    <div class="badge">${BADGE_LABEL}</div>
-    <section class="steps">
-      <strong>Install steps:</strong>
-      <ol>
-        <li>Open this page in <strong>Safari</strong> on your registered iPhone.</li>
-        <li>Tap <strong>Install on iPhone</strong> above.</li>
-        <li>Tap <strong>Install</strong> in the prompt and check your Home Screen.</li>
-      </ol>
-    </section>
-    <section class="qr-wrap">
-      <p class="eyebrow" style="margin-bottom:8px;">Scan from iPhone Camera</p>
-      <img class="qr" src="./qr.png" alt="QR code to install ${DISPLAY_NAME}">
-    </section>
-    <p class="foot">Developer Mode must be enabled on the target iPhone.</p>
-  </main>
-</body>
-</html>
-EOF
+# Build manifest.template.plist with placeholders that the Worker replaces with signed XML-escaped URLs
+python3 -c '
+import sys
+src, dst, base_url, ipa_name = sys.argv[1:5]
+with open(src, "r", encoding="utf-8") as f:
+    xml = f.read()
+xml = xml.replace(f"{base_url}/{ipa_name}", "__APP_URL__")
+xml = xml.replace(f"{base_url}/icon-57.png", "__ICON_57_URL__")
+xml = xml.replace(f"{base_url}/icon-512.png", "__ICON_512_URL__")
+with open(dst, "w", encoding="utf-8") as f:
+    f.write(xml)
+' "$EXPORT_DIR/manifest.plist" "$DIST_DIR/$TOKEN/manifest.template.plist" "$BASE_URL" "$IPA_NAME"
+plutil -lint "$DIST_DIR/$TOKEN/manifest.template.plist"
 
-echo "=== 5. Deploying to Cloudflare Workers Static Assets ==="
-if [[ ! -d "$OTA_WORKER_DIR/node_modules/cf" ]]; then
-  echo "Installing cf devDependency in $OTA_WORKER_DIR..."
+# Keep single file if <= 24 MiB; split into 20 MiB chunks otherwise
+CHUNK_SUMMARY="$(python3 -c '
+import json, os, shutil, sys
+
+src_ipa, out_dir, ipa_name, build_id, display_name, version, build, badge_label, publish_time, has_icon = sys.argv[1:11]
+THRESHOLD = 24 * 1024 * 1024  # 24 MiB
+CHUNK_SIZE = 20 * 1024 * 1024 # 20 MiB (safely under 25 MiB per-file limit)
+
+total = os.path.getsize(src_ipa)
+chunks = []
+chunked = total > THRESHOLD
+
+if not chunked:
+    shutil.copy2(src_ipa, os.path.join(out_dir, ipa_name))
+    chunks.append({"name": ipa_name, "offset": 0, "size": total})
+else:
+    idx = 0
+    offset = 0
+    with open(src_ipa, "rb") as f:
+        while True:
+            buf = f.read(CHUNK_SIZE)
+            if not buf:
+                break
+            cname = f"{ipa_name}.part-{idx:04d}"
+            with open(os.path.join(out_dir, cname), "wb") as cf:
+                cf.write(buf)
+            chunks.append({"name": cname, "offset": offset, "size": len(buf)})
+            offset += len(buf)
+            idx += 1
+
+size_label = f"{total / (1024 * 1024):.1f} MB"
+meta = {
+    "buildId": build_id,
+    "displayName": display_name,
+    "version": version,
+    "build": build,
+    "badgeLabel": badge_label,
+    "publishTime": publish_time,
+    "ipaName": ipa_name,
+    "ipaBytes": total,
+    "ipaSizeLabel": size_label,
+    "hasIcon": has_icon == "true",
+    "chunked": chunked,
+    "chunks": chunks,
+}
+with open(os.path.join(out_dir, "build.json"), "w", encoding="utf-8") as mf:
+    json.dump(meta, mf)
+
+label = f"{len(chunks)} x 20 MiB chunks" if chunked else "1 static file"
+print(f"{size_label} ({label})")
+' "$EXPORT_DIR/${APP_NAME}.ipa" "$DIST_DIR/$TOKEN" "$IPA_NAME" "$BUILD_ID" "$DISPLAY_NAME" "$VERSION" "$BUILD" "$BADGE_LABEL" "$PUBLISH_TIME_LOCAL" "$HAS_ICON")"
+
+echo "Prepared IPA: ${CHUNK_SUMMARY}"
+
+echo "=== 5. Deploying Worker + Static Assets to Cloudflare ==="
+if [[ ! -d "$OTA_WORKER_DIR/node_modules/@cloudflare/vite-plugin" || ! -d "$OTA_WORKER_DIR/node_modules/cf" ]]; then
+  echo "Installing dependencies in $OTA_WORKER_DIR..."
   (cd "$OTA_WORKER_DIR" && npm install --prefer-offline --no-audit --no-fund)
 fi
 
-export CF_ACCOUNT_ID OTA_DOMAIN OTA_WORKER_NAME
-(cd "$OTA_WORKER_DIR" && npx cf deploy "$DIST_DIR" --dry-run)
-(cd "$OTA_WORKER_DIR" && npx cf deploy "$DIST_DIR" --message "OTA Build ${BUILD} (${TS})")
+export CF_ACCOUNT_ID OTA_DOMAIN OTA_WORKER_NAME OTA_DIST_DIR="$DIST_DIR"
+(cd "$OTA_WORKER_DIR" && npx cf deploy --dry-run)
+(cd "$OTA_WORKER_DIR" && npx cf deploy --secrets-file "$SECRETS_JSON" --message "OTA Build ${BUILD} (${TS})")
 
 echo ""
 echo "========================================"
 echo "OTA Install URL: ${BASE_URL}/"
-echo "Manifest URL:    ${MANIFEST_URL}"
-echo "IPA:             ${IPA_NAME} (${IPA_SIZE_MB})"
+echo "IPA Bundle:      ${IPA_NAME} — ${CHUNK_SUMMARY}"
+echo "Passcode File:   ${PASSCODE_FILE} (gitignored; never commit)"
 echo "QR Code:         ${DIST_DIR}/${TOKEN}/qr.png"
 echo "========================================"
