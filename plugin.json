@@ -1,0 +1,18 @@
+{
+  "name": "ios-ota-deploy",
+  "displayName": "iOS Remote OTA Deploy",
+  "version": "1.0.0",
+  "description": "Deploy signed iOS, CarPlay, and WidgetKit development builds Over-The-Air via Apple itms-services:// and Cloudflare Workers Static Assets — no VPN, no R2 bucket, and no TestFlight wait.",
+  "author": {
+    "name": "Calvin Huang",
+    "url": "https://github.com/zacalex"
+  },
+  "repository": "https://github.com/zacalex/ios-ota-deploy",
+  "homepage": "https://github.com/zacalex/ios-ota-deploy",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Set up private iOS OTA deployment on Cloudflare Workers Static Assets for this Xcode project",
+    "Archive and push a signed development build to my iPhone remotely with a QR install link",
+    "Verify my app and WidgetKit extension provisioning profiles contain my iPhone UDID before OTA export"
+  ]
+}

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="iOS Remote OTA Deploy">
+  <rect x="24" y="24" width="208" height="208" rx="48" fill="#161616" stroke="#F7F6F2" stroke-opacity="0.22" stroke-width="6"/>
+  <!-- Minimalist iPhone silhouette -->
+  <rect x="86" y="70" width="84" height="132" rx="18" fill="none" stroke="#F7F6F2" stroke-width="9"/>
+  <rect x="114" y="82" width="28" height="6" rx="3" fill="#F7F6F2" fill-opacity="0.8"/>
+  <line x1="112" y1="186" x2="144" y2="186" stroke="#F7F6F2" stroke-opacity="0.65" stroke-width="5" stroke-linecap="round"/>
+  <!-- OTA signal arcs -->
+  <path d="M98 56 A38 38 0 0 1 158 56" fill="none" stroke="#3EA36D" stroke-width="8" stroke-linecap="round"/>
+  <path d="M111 66 A22 22 0 0 1 145 66" fill="none" stroke="#3EA36D" stroke-width="7" stroke-linecap="round"/>
+  <!-- Downward install arrow -->
+  <line x1="128" y1="108" x2="128" y2="156" stroke="#3EA36D" stroke-width="9" stroke-linecap="round"/>
+  <polyline points="108,138 128,158 148,138" fill="none" stroke="#3EA36D" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
