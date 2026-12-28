@@ -83,6 +83,7 @@ if [[ -z "$TOKEN" || -z "$OTA_PASSCODE" || -z "$OTA_SIGNING_SECRET" ]]; then
 fi
 
 # JSON format avoids dotenv $VAR expansion pitfalls inside cf deploy --secrets-file
+export OTA_PASSCODE OTA_SIGNING_SECRET
 python3 -c '
 import json, os, sys
 path = sys.argv[1]
